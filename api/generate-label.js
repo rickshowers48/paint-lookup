@@ -538,6 +538,15 @@ function findInDescriptionLines(descLines, ...needles) {
 }
 
 function extractFromWixPayload(body) {
+  // Kept for backwards compatibility: first pen only.
+  const all = extractAllFromWixPayload(body);
+  return all && all.pens.length ? all.pens[0] : null;
+}
+
+// Every pen in the order (a line item with a Registration line), plus
+// whether the order includes gift wrapping. Non-pen items such as the
+// £1 gift wrap are skipped, so they never produce a label.
+function extractAllFromWixPayload(body) {
   const candidates = [
     body,
     body.order,
@@ -555,17 +564,29 @@ function extractFromWixPayload(body) {
   const lineItems = order.lineItems || order.line_items || [];
   if (!Array.isArray(lineItems) || lineItems.length === 0) return null;
 
-  const line = lineItems[0];
-  const descLines = line.descriptionLines || line.description_lines || [];
-
-  return {
-    reg:       findInDescriptionLines(descLines, 'Registration', 'Reg'),
-    paintName: findInDescriptionLines(descLines, 'Paint name', 'PaintName'),
-    paintCode: findInDescriptionLines(descLines, 'Paint code', 'PaintCode'),
-    bodyType:  findInDescriptionLines(descLines, 'Body type', 'BodyType', 'Silhouette'),
-    vehicle:   findInDescriptionLines(descLines, 'Vehicle'),
-    orderId:   order.number || order.orderNumber || order.id || order._id || body.orderId || null,
+  const orderId = order.number || order.orderNumber || order.id || order._id || body.orderId || null;
+  const nameOf = (li) => {
+    const n = li.productName || li.name || li.itemName || '';
+    return typeof n === 'string' ? n : (n.original || n.translated || '');
   };
+  const giftWrap = lineItems.some((li) => /gift/i.test(nameOf(li)));
+
+  const pens = [];
+  for (const line of lineItems) {
+    const descLines = line.descriptionLines || line.description_lines || [];
+    const reg = findInDescriptionLines(descLines, 'Registration', 'Reg');
+    if (!reg) continue;
+    pens.push({
+      reg,
+      paintName: findInDescriptionLines(descLines, 'Paint name', 'PaintName'),
+      paintCode: findInDescriptionLines(descLines, 'Paint code', 'PaintCode'),
+      bodyType:  findInDescriptionLines(descLines, 'Body type', 'BodyType', 'Silhouette'),
+      vehicle:   findInDescriptionLines(descLines, 'Vehicle'),
+      quantity:  Number(line.quantity) || 1,
+      orderId,
+    });
+  }
+  return { orderId, giftWrap, pens };
 }
 
 // Translate short categorical silhouetteKey → specific filename.
@@ -649,71 +670,81 @@ module.exports = async function handler(req, res) {
       console.log('[generate-label] inbound body (first 4KB) =', peek);
     } catch (e) { /* swallow */ }
 
-    let inputs = null;
+    // Build the list of labels to make.
+    let jobs = [];
+    let giftWrap = false;
     if (body.reg && (body.paintName || body.paintCode)) {
-      inputs = {
+      jobs = [{
         reg: body.reg,
         paintName: body.paintName,
         paintCode: body.paintCode,
         bodyType: body.bodyType || null,
         orderId: body.orderId || null,
-      };
+        quantity: 1,
+      }];
+      giftWrap = !!body.giftWrap;
     } else {
-      inputs = extractFromWixPayload(body);
+      const all = extractAllFromWixPayload(body);
+      if (all) { jobs = all.pens; giftWrap = all.giftWrap; }
     }
 
-    // A TBC order may arrive with an empty code — that's allowed now.
-    if (inputs && inputs.reg && !inputs.paintCode) inputs.paintCode = 'TBC';
-    if (inputs && inputs.reg && !inputs.paintName) inputs.paintName = 'Colour to confirm';
-    if (!inputs || !inputs.reg || !inputs.paintName || !inputs.paintCode) {
+    if (!jobs.length) {
       return res.status(400).json({
         error: 'missing_fields',
         required: ['reg', 'paintName', 'paintCode'],
-        got: inputs,
         hint: 'Send either {reg,paintName,paintCode,bodyType} directly, ' +
               'or a Wix order payload with description lines named ' +
               '"Registration","Paint name","Paint code".',
       });
     }
 
-    // bodyType resolution chain:
-    //   1. caller provided it explicitly
-    //   2. found in Wix description lines (rare)
-    //   3. lookup via /api/lookup using the reg
-    //   4. fallback default
-    if (!inputs.bodyType && inputs.reg) {
-      inputs.bodyType = await lookupBodyTypeByReg(inputs.reg);
+    const results = [];
+    for (let i = 0; i < jobs.length; i++) {
+      const inputs = jobs[i];
+      // A TBC order may arrive with an empty code — that's allowed.
+      if (!inputs.paintCode) inputs.paintCode = 'TBC';
+      if (!inputs.paintName) inputs.paintName = 'Colour to confirm';
+
+      if (!inputs.bodyType && inputs.reg) {
+        inputs.bodyType = await lookupBodyTypeByReg(inputs.reg);
+      }
+      inputs.bodyType = mapShortKeyToSilhouetteFile(inputs.bodyType) || 'suv-family';
+
+      // File name tags: pen number when an order has several pens,
+      // xN when they ordered more than one of the same, GIFT when
+      // the order includes gift wrapping.
+      let tag = inputs.orderId ? String(inputs.orderId) : '';
+      if (jobs.length > 1) tag += (tag ? '-' : '') + (i + 1);
+      if (inputs.quantity > 1) tag += (tag ? '-' : '') + 'x' + inputs.quantity;
+      if (giftWrap) tag += (tag ? '-' : '') + 'GIFT';
+
+      const { reg, paintName, paintCode, bodyType } = inputs;
+      const epsBuf = await generateLabelEps({ reg, paintName, paintCode, bodyType });
+      const tbc = isTbc(paintCode);
+      const dropboxPath = labelPaths({ reg, orderId: tag, tbc });
+      await uploadToDropbox(epsBuf, dropboxPath);
+
+      if (tbc) {
+        await rememberPending({
+          reg: String(reg).replace(/\s+/g, '').toUpperCase(),
+          orderId: tag,
+          vehicle: inputs.vehicle || '',
+          colour: paintName || '',
+          bodyType,
+          checkPath: dropboxPath,
+        });
+      }
+      results.push({ reg, paintName, paintCode, bodyType, tbc, dropboxPath });
     }
-    inputs.bodyType = mapShortKeyToSilhouetteFile(inputs.bodyType);
-    if (!inputs.bodyType) {
-      inputs.bodyType = 'suv-family';
-    }
-    console.log('[generate-label] resolved bodyType =', inputs.bodyType);
 
-    const { reg, paintName, paintCode, bodyType, orderId } = inputs;
-    const epsBuf = await generateLabelEps({ reg, paintName, paintCode, bodyType });
-
-    const tbc = isTbc(paintCode);
-    const dropboxPath = labelPaths({ reg, orderId, tbc });
-
-    await uploadToDropbox(epsBuf, dropboxPath);
-
-    if (tbc) {
-      await rememberPending({
-        reg: String(reg).replace(/\s+/g, '').toUpperCase(),
-        orderId: orderId ? String(orderId) : '',
-        vehicle: inputs.vehicle || '',
-        colour: paintName || '',
-        bodyType,
-        checkPath: dropboxPath,
-      });
-    }
-
+    const first = results[0];
     return res.status(200).json({
       ok: true,
-      tbc,
-      dropboxPath,
-      resolved: { reg, paintName, paintCode, bodyType, orderId },
+      tbc: first.tbc,
+      dropboxPath: first.dropboxPath,
+      giftWrap,
+      labels: results,
+      resolved: first,
     });
   } catch (err) {
     console.error('[generate-label]', err);
@@ -722,4 +753,4 @@ module.exports = async function handler(req, res) {
 };
 
 module.exports.generateLabelEps = generateLabelEps;
-module.exports._internals = { labelPaths, isTbc, PENDING_KEY, mapShortKeyToSilhouetteFile, lookupBodyTypeByReg };
+module.exports._internals = { labelPaths, isTbc, PENDING_KEY, mapShortKeyToSilhouetteFile, lookupBodyTypeByReg, extractAllFromWixPayload };
